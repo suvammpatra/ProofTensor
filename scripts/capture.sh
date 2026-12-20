@@ -27,7 +27,7 @@
 # Each record is a folder EVIDENCE_DIR/<UTC time>_<kind>_<label>/ holding:
 #   command.txt      working folder and exact argv
 #   environment.txt  machine, OS and tool versions
-#   upstream.txt     upstream commit, comparison with the pin, and `git status` (must be empty)
+#   upstream.txt     upstream commit against the pin, and `git status` (must be empty), both before and after the run
 #   project.sha256   SHA-256 of every project source file at the time of the run
 #   policy.txt       (verdict only) output of check_policy.sh
 #   clean.log        (with --fresh) output of `bazel clean`
@@ -113,26 +113,32 @@ try() { command -v "$1" > /dev/null || { echo unavailable; return; }; "$@" 2>&1 
   echo "rattle_compiler: $( [ -f "$rattle_root/rattle/build/rattle" ] && sha256sum "$rattle_root/rattle/build/rattle" | cut -d' ' -f1 || echo absent)"
 } > "$run/environment.txt"
 
-# ---- Upstream: pinned and unmodified?
-upstream_state=ABSENT
-{
-  echo "rattle_root: $rattle_root"
-  echo "pinned_commit: $RATTLE_COMMIT"
-  if git -C "$rattle_root" rev-parse --git-dir > /dev/null 2>&1; then
-    head=$(git -C "$rattle_root" rev-parse HEAD)
-    echo "head_commit: $head"
-    # Untracked files count as changes too. build/ and bazel-* are in upstream's .gitignore.
-    changes=$(git -C "$rattle_root" status --porcelain)
-    if [ "$head" != "$RATTLE_COMMIT" ]; then upstream_state=OFF-PIN
-    elif [ -n "$changes" ]; then upstream_state=MODIFIED
-    else upstream_state=PINNED-CLEAN; fi
-    echo "state: $upstream_state"
-    echo "git_status_porcelain:"
-    echo "${changes:-  (empty)}"
-  else
-    echo "state: ABSENT (no git checkout there)"
-  fi
-} > "$run/upstream.txt"
+# ---- Upstream: pinned and unmodified? Checked before the run and again after it.
+# check_upstream WHEN: appends a section to upstream.txt and sets $checked_state.
+check_upstream() {
+  local head changes
+  checked_state=ABSENT
+  {
+    echo "[$1]"
+    if git -C "$rattle_root" rev-parse --git-dir > /dev/null 2>&1; then
+      head=$(git -C "$rattle_root" rev-parse HEAD)
+      echo "head_commit: $head"
+      # Untracked files count as changes too. build/ and bazel-* are in upstream's .gitignore.
+      changes=$(git -C "$rattle_root" status --porcelain)
+      if [ "$head" != "$RATTLE_COMMIT" ]; then checked_state=OFF-PIN
+      elif [ -n "$changes" ]; then checked_state=MODIFIED
+      else checked_state=PINNED-CLEAN; fi
+      echo "state: $checked_state"
+      echo "git_status_porcelain:"
+      echo "${changes:-  (empty)}"
+    else
+      echo "state: ABSENT (no git checkout there)"
+    fi
+  } >> "$run/upstream.txt"
+}
+printf 'rattle_root: %s\npinned_commit: %s\n' "$rattle_root" "$RATTLE_COMMIT" > "$run/upstream.txt"
+check_upstream before
+upstream_state=$checked_state
 
 # ---- Project sources at the time of the run
 (cd "$project" && find . \( -path ./evidence -o -name 'bazel-*' -o -path ./.git \) -prune -o -type f -print0 |
@@ -164,6 +170,8 @@ status=${PIPESTATUS[0]}
 set -e
 finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 echo "$status" > "$run/exit_code"
+check_upstream after
+upstream_after=$checked_state
 
 # ---- Files to keep, only from a successful run
 if [ ${#collect[@]} -gt 0 ]; then
@@ -189,20 +197,28 @@ case $kind in
     else verdict="NOT VERIFIED (bazel build exited $status)"; fi ;;
   other) verdict="EXIT $status" ;;
 esac
+# A toolchain or proof result counts only if upstream was pinned and unmodified both before and after the run.
+case $kind in
+  bootstrap | smoke | test | verdict)
+    if [ "$status" -eq 0 ] && { [ "$upstream_state" != PINNED-CLEAN ] || [ "$upstream_after" != PINNED-CLEAN ]; }; then
+      verdict="NOT VALID (exit 0, but upstream was $upstream_state before and $upstream_after after; see upstream.txt)"
+    fi ;;
+esac
 {
   echo "kind: $kind"
   echo "label: $label"
   echo "started: $started"
   echo "finished: $finished"
   echo "exit_code: $status"
-  echo "upstream: $upstream_state"
+  echo "upstream_before: $upstream_state"
+  echo "upstream_after: $upstream_after"
   echo "policy: $policy"
   echo "result: $verdict"
 } > "$run/result.txt"
 
 index=$(dirname "$evidence")/INDEX.tsv
-[ -f "$index" ] || printf 'started\tkind\tlabel\texit\tupstream\tpolicy\tresult\trecord\n' > "$index"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$started" "$kind" "$label" "$status" "$upstream_state" "$policy" "$verdict" "${run#"$project"/}" >> "$index"
+[ -f "$index" ] || printf 'started\tkind\tlabel\texit\tupstream_before\tupstream_after\tpolicy\tresult\trecord\n' > "$index"
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$started" "$kind" "$label" "$status" "$upstream_state" "$upstream_after" "$policy" "$verdict" "${run#"$project"/}" >> "$index"
 
 echo "capture: $verdict"
 echo "capture: record in $run"

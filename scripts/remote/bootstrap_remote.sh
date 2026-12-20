@@ -38,7 +38,7 @@ phase_system() {
   # tmux: keeps the bootstrap alive across SSH drops. gawk, diffutils, findutils, coreutils: bootstrap scripts.
   sudo apt-get update
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential ca-certificates coreutils curl diffutils file findutils gawk git grep procps sed tar time tmux unzip xz-utils zip
+    build-essential ca-certificates coreutils curl diffutils file findutils gawk git grep procps sed tar time tmux unzip util-linux xz-utils zip
 
   say "system: Bazelisk $BAZELISK_VERSION as /usr/local/bin/bazel"
   local tmp
@@ -47,18 +47,25 @@ phase_system() {
   echo "$BAZELISK_SHA256  $tmp/bazelisk" | sha256sum --check --strict || die "Bazelisk's SHA-256 does not match config/upstream.env"
   sudo install -m 755 "$tmp/bazelisk" /usr/local/bin/bazel
   rm -rf "$tmp"
-  bazel version > /dev/null 2>&1 || true # Bazelisk fetches Bazel lazily, per .bazelversion.
+  # Bazelisk fetches Bazel lazily, per the .bazelversion of the folder it runs in. Outside one it would
+  # fetch the latest Bazel, so nothing is run here.
 }
 
 phase_fetch() {
   say "fetch: $RATTLE_REPO_URL at $RATTLE_COMMIT into $RATTLE_ROOT"
+  local fresh=""
   if [ ! -d "$RATTLE_ROOT/.git" ]; then
     mkdir -p "$(dirname "$RATTLE_ROOT")"
     # Blobless: full history of commits and trees, file contents fetched on checkout.
     git clone --filter=blob:none --no-checkout "$RATTLE_REPO_URL" "$RATTLE_ROOT"
+    fresh=yes
   fi
   git -C "$RATTLE_ROOT" fetch --quiet origin "$RATTLE_COMMIT" || true
-  [ -z "$(git -C "$RATTLE_ROOT" status --porcelain)" ] || die "$RATTLE_ROOT has local changes; refusing to touch it"
+  # A --no-checkout clone has an empty index, so `git status` lists every file as deleted. Only an
+  # existing checkout can have local changes worth protecting.
+  if [ -z "$fresh" ]; then
+    [ -z "$(git -C "$RATTLE_ROOT" status --porcelain)" ] || die "$RATTLE_ROOT has local changes; refusing to touch it"
+  fi
   git -C "$RATTLE_ROOT" -c advice.detachedHead=false checkout --quiet "$RATTLE_COMMIT"
   [ "$(git -C "$RATTLE_ROOT" rev-parse HEAD)" = "$RATTLE_COMMIT" ] || die "checkout did not reach the pinned commit"
   echo "HEAD: $(git -C "$RATTLE_ROOT" log -1 --format='%H %ci %s')"
@@ -121,10 +128,20 @@ phase_preflight() {
   local cu
   cu=$(ls --version | head -n 1 | awk '{ print $NF }')
   at_least "$cu" 8.31 && pass "GNU coreutils $cu" || bad "coreutils $cu; needs 8.31 or later"
-  for tool in git curl gcc awk sed find diff sha256sum tar /usr/bin/time; do
+  for tool in git curl gcc awk sed find diff sha256sum tar unshare tmux /usr/bin/time; do
     command -v "$tool" > /dev/null && pass "$tool" || bad "$tool missing (system phase)"
   done
   [ "$(id -u)" -ne 0 ] && pass "not root" || warn "running as root; a normal user is recommended for Bazel"
+
+  # Bazel's linux-sandbox needs unprivileged user namespaces, and Ubuntu 24.04 restricts them through
+  # AppArmor by default. This is not needed for bootstrap.sh, which doesn't use Bazel. See REMOTE_SETUP.md §6.
+  local userns_sysctl
+  userns_sysctl=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2> /dev/null || echo absent)
+  if unshare --user --map-root-user true 2> /dev/null; then
+    pass "unprivileged user namespaces work (apparmor_restrict_unprivileged_userns=$userns_sysctl)"
+  else
+    warn "unprivileged user namespaces are blocked (apparmor_restrict_unprivileged_userns=$userns_sysctl); Bazel's linux-sandbox may fail (REMOTE_SETUP.md §6)"
+  fi
 
   if command -v bazel > /dev/null; then
     [ "$(sha256sum "$(command -v bazel)" | cut -d' ' -f1)" = "$BAZELISK_SHA256" ] && pass "bazel is the pinned Bazelisk" || warn "bazel on PATH is not the pinned Bazelisk"
@@ -165,8 +182,10 @@ phase_outside() {
 phase_smoke() {
   [ -f "$RATTLE_ROOT/rattle/build/rattle" ] || die "no build/rattle; run the bootstrap phase first"
   say "smoke: the first two commands of rattle/README.md (the first build also checks the logic and std, about 5 minutes on 12 cores)"
-  bash "$capture" --kind smoke --label upstream-cat --cwd "$RATTLE_ROOT/rattle" -- bash -c 'echo hello | bazel run //tests/programs/cat'
-  bash "$capture" --kind smoke --label upstream-stack-test --cwd "$RATTLE_ROOT/rattle" -- bazel test //tests/runner/stack:stack_test
+  # rattle/MODULE.bazel.lock is an upstream file. Bazel's default --lockfile_mode=update could rewrite it,
+  # which would modify upstream, so a lock that is out of date fails the run instead.
+  bash "$capture" --kind smoke --label upstream-cat --cwd "$RATTLE_ROOT/rattle" -- bash -c 'echo hello | bazel run --lockfile_mode=error //tests/programs/cat'
+  bash "$capture" --kind smoke --label upstream-stack-test --cwd "$RATTLE_ROOT/rattle" -- bazel test --lockfile_mode=error //tests/runner/stack:stack_test
 }
 
 [ $# -gt 0 ] || { sed -n '2,20p' "$0"; exit 2; }

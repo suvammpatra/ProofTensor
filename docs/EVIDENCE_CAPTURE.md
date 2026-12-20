@@ -26,7 +26,7 @@ Each run gets a new folder, `evidence/runs/<UTC time>_<kind>_<label>/`. An exist
 |---|---|
 | `command.txt` | Working folder and exact argv |
 | `environment.txt` | Kernel, OS, CPU, cores, AVX2, memory, disk, and the versions of Bash, coreutils, gcc, git, rustup, the pinned rustc and Bazel. Also the SHA-256 of `build/rattle`. |
-| `upstream.txt` | Upstream HEAD against the pin, and the full `git status --porcelain`, untracked files included. State is `PINNED-CLEAN`, `MODIFIED`, `OFF-PIN` or `ABSENT`. |
+| `upstream.txt` | Upstream HEAD against the pin, and the full `git status --porcelain`, untracked files included, in a `[before]` and an `[after]` section. Each state is `PINNED-CLEAN`, `MODIFIED`, `OFF-PIN` or `ABSENT`. |
 | `project.sha256` | SHA-256 of every project file at the time of the run, so a record names the exact sources it checked |
 | `policy.txt` | Verdict runs only: the output of `check_policy.sh` |
 | `clean.log`, `clean_exit_code` | With `--fresh`: `bazel clean` before the run |
@@ -50,6 +50,8 @@ The classification comes **only from the exit status**, never from searching the
 | `test` | `TESTS PASSED (test result, not a proof claim)` | `TESTS FAILED` |
 | `verdict` | `PROOFS CHECKED (bazel build exited 0)`, but only with policy `CLEAN` and upstream `PINNED-CLEAN`. Otherwise `NOT A VERIFICATION RESULT (…)`. | `NOT VERIFIED (bazel build exited N)` |
 | `antt` | `ANTT ACCEPTED (standalone check)` | 1 `REFUSED`, 2 `WRONG CALL`, 3 `LIMIT MET (says nothing against the text)`, as in AnTT's exit statuses |
+
+For `bootstrap`, `smoke`, `test` and `verdict`, an exit 0 counts only if upstream was `PINNED-CLEAN` **both before and after** the run. Otherwise the result is `NOT VALID (exit 0, but upstream was … before and … after)`. This catches a command that modifies upstream as it runs, for example Bazel rewriting `rattle/MODULE.bazel.lock`. `INDEX.tsv` has an `upstream_before` and an `upstream_after` column.
 
 ### What a verdict run may be
 
@@ -89,7 +91,7 @@ The milestone is met only by all of the following:
 
 ## 6. What was tested on the laptop (2026-12-20)
 
-Run in WSL2 against the pinned upstream clone. Bazel is not installed there, so these tests exercise the mechanism, not Rattle. Records were written to a scratch folder, not to `evidence/`.
+Run in WSL2 against the pinned upstream clone. Bazel is not installed there, so these tests exercise the mechanism, not Rattle. Records were written to a scratch folder, not to `evidence/`. Tests made after the project was put under Git used a stub `git` on `PATH`, so they ran no Git command.
 
 | Case | Command | Result |
 |---|---|---|
@@ -101,6 +103,9 @@ Run in WSL2 against the pinned upstream clone. Bazel is not installed there, so 
 | Dev run | `--kind dev -- false` | `NO VERDICT (…; exit 1)` |
 | AnTT limit | `--kind antt -- sh -c "exit 3"` | `ANTT LIMIT MET (…)` |
 | Missing tools | `environment.txt` | `unavailable` for gcc, rustup and Bazel |
+| Upstream unchanged (stub `git`) | `--kind smoke -- true` | `UPSTREAM SMOKE PASSED`, before and after both `PINNED-CLEAN` |
+| Upstream changed during the run (stub `git` that reports ` M rattle/MODULE.bazel.lock` once the command has run) | `--kind smoke -- touch MARKER` | Exit 0, but `NOT VALID (… PINNED-CLEAN before and MODIFIED after …)`. The `[after]` section names the file. |
+| Failing smoke (stub `git`) | `--kind smoke -- false` | `UPSTREAM SMOKE FAILED` |
 | Policy, clean project | `check_policy.sh` | `POLICY: CLEAN`, exit 0 |
 | Policy, fixture | A fixture with `proved = False`, `axioms = […]`, `from Prim.Axiom use lem`, `axiom cheat : ⊥`, plus the command `--define checked=take`. Also the same words inside comments. | All 5 violations found, both comments ignored, exit 1 |
 
