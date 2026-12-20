@@ -1,0 +1,12 @@
+# Bazel's output links. They will appear once the ProofTensor module exists.
+/bazel-*
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# evidence/ is deliberately NOT ignored: its records are part of the project's history.
+# The upstream Rattle checkout lives outside this repository ($HOME/prooftensor-work/rattle on the remote machine).

@@ -1,0 +1,16 @@
+# Every text file is stored and checked out with LF line endings, whatever core.autocrlf says.
+# The scripts run under Bash on Linux, where a CR breaks them, and AnTT and Rattle sources are Linux-only.
+* text=auto eol=lf
+
+*.sh     text eol=lf
+*.env    text eol=lf
+*.md     text eol=lf
+*.rt     text eol=lf
+*.antt   text eol=lf
+*.bazel  text eol=lf
+*.bzl    text eol=lf
+.bazelrc text eol=lf
+.bazelversion text eol=lf
+
+# Evidence records are kept byte for byte: no line-ending conversion, no textual diff merging.
+evidence/** -text -merge
